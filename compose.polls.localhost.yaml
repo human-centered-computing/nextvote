@@ -1,0 +1,11 @@
+services:
+  nextvote:
+    environment:
+      NEXTVOTE_POLL_AUDIENCE_FILE: /config/poll-audience.json
+    volumes:
+      - type: bind
+        source: ${NEXTVOTE_POLL_AUDIENCE_FILE:?Set a private, reviewed audience registry file}
+        target: /config/poll-audience.json
+        read_only: true
+        bind:
+          create_host_path: false

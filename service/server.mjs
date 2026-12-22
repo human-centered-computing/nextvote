@@ -3,6 +3,14 @@ import { readFileSync,mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Attachments,storageClient,MAX,Fault } from './attachments.mjs';
+import { Polls } from './polls.mjs';
+
+async function jsonBody(req){
+  if(!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type']??''))throw new Fault(415,'invalid_content_type');
+  let size=0;const chunks=[];
+  for await(const chunk of req){size+=chunk.length;if(size>65536)throw new Fault(413,'payload_too_large');chunks.push(chunk);}
+  try{const value=JSON.parse(Buffer.concat(chunks,size));if(!value||typeof value!=='object'||Array.isArray(value))throw Error();return value;}catch{throw new Fault(400,'invalid_json');}
+}
 export function identity({issuer,tokenUrl,introspectionUrl,clientId,secret,tenant,browserClients,fetcher=fetch}){
   if(!issuer||!tokenUrl||!introspectionUrl||!clientId||!secret||!tenant||!browserClients?.length)throw Error('Missing identity settings');
   async function oidc(url,form){
@@ -19,7 +27,7 @@ export function identity({issuer,tokenUrl,introspectionUrl,clientId,secret,tenan
     }
   };
 }
-export function server(service,authenticate){
+export function server(service,authenticate,polls){
   let active=0;
   return createServer(async(req,res)=>{
     const reply=(status,data)=>{res.writeHead(status,{'content-type':'application/json','cache-control':'no-store','x-content-type-options':'nosniff'});res.end(JSON.stringify(data));};
@@ -27,7 +35,21 @@ export function server(service,authenticate){
       if(req.method==='GET'&&req.url==='/api/nextvote/health')return reply(200,{status:'alive',attachmentsConfigured:service.attachmentsConfigured});
       if(active>=4)throw new Fault(429,'busy');active++;
       try{
-        const u=await authenticate(req),path=new URL(req.url,'http://localhost').pathname;
+        const u=await authenticate(req),url=new URL(req.url,'http://localhost'),path=url.pathname;
+        if(polls&&req.method==='GET'&&path==='/api/nextvote/poll-audience')
+          return reply(200,{items:polls.audience(u,url.searchParams.get('query'))});
+        if(polls&&path==='/api/nextvote/polls'){
+          if(req.method==='GET')return reply(200,{items:polls.list(u)});
+          if(req.method==='POST')return reply(201,polls.create(u,await jsonBody(req),req.headers['idempotency-key']));
+        }
+        const poll=/^\/api\/nextvote\/polls\/([0-9a-f-]{36})(?:\/(vote|close|handoff|publication-plan))?$/.exec(path);
+        if(polls&&poll){
+          if(req.method==='GET'&&!poll[2])return reply(200,polls.read(u,poll[1]));
+          if(req.method==='GET'&&poll[2]==='handoff')return reply(200,polls.handoff(u,poll[1]));
+          if(req.method==='POST'&&poll[2]==='vote')return reply(200,polls.vote(u,poll[1],(await jsonBody(req)).optionId));
+          if(req.method==='PUT'&&poll[2]==='publication-plan')return reply(200,polls.planPublication(u,poll[1],(await jsonBody(req)).publishAt));
+          if(req.method==='POST'&&poll[2]==='close')return reply(200,polls.close(u,poll[1]));
+        }
         if(req.method==='GET'&&path==='/api/nextvote/attachment-resources')return reply(200,{items:service.resources(u)});
         const route=/^\/api\/nextvote\/resources\/([A-Za-z0-9_.:@-]+)\/revisions\/([A-Za-z0-9_.:@-]+)\/attachments$/.exec(path);
         if(route&&req.method==='GET')return reply(200,await service.list(u,route[1],route[2]));
@@ -56,5 +78,7 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
   const file=env.NEXTVOTE_DATABASE??'/data/attachments.sqlite';mkdirSync(dirname(file),{recursive:true});
   const registry=()=>JSON.parse(readFileSync(env.NEXTVOTE_RESOURCE_FILE??'/config/resources.json','utf8'));
   const service=new Attachments(file,registry,storageClient({base:env.NEXTSTORAGE_URL,token:id.token}));
-  const app=server(service,id.authenticate);app.requestTimeout=30000;app.headersTimeout=10000;app.listen(Number(env.PORT??8109),'0.0.0.0');
+  const pollFile=env.NEXTVOTE_POLL_DATABASE??'/data/polls.sqlite';mkdirSync(dirname(pollFile),{recursive:true});
+  const polls=new Polls(pollFile,()=>JSON.parse(readFileSync(env.NEXTVOTE_POLL_AUDIENCE_FILE??'/config/poll-audience.json','utf8')));
+  const app=server(service,id.authenticate,polls);app.requestTimeout=30000;app.headersTimeout=10000;app.listen(Number(env.PORT??8109),'0.0.0.0');
 }
