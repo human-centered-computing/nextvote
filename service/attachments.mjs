@@ -20,14 +20,16 @@ export class Attachments{
     check(r,404,'resource_not_found');return r;
   }
   canRead(user,r,row){return row.purpose==='reference_material'||row.actor===user.sub||r.organizers.includes(user.sub);}
-  resources(user){return this.grants(user).map(r=>({id:r.id,revision:r.revision,title:r.title,canUpload:Date.parse(r.openUntil)>this.clock(),purpose:r.organizers.includes(user.sub)?'reference_material':'response_attachment'}));}
+  resources(user){return this.grants(user).map(r=>({id:r.id,revision:r.revision,title:r.title,canUpload:this.attachmentsConfigured&&Date.parse(r.openUntil)>this.clock(),purpose:r.organizers.includes(user.sub)?'reference_material':'response_attachment'}));}
+  get attachmentsConfigured(){return this.storage.configured!==false;}
+  requireStorage(){check(this.attachmentsConfigured,503,'storage_not_configured');}
   async list(user,id,revision){
     const r=this.grant(user,id,revision);
     const rows=this.db.prepare('SELECT * FROM attachments WHERE tenant=? AND resource=? AND revision=? ORDER BY rowid DESC LIMIT 100').all(user.tenant,id,revision).filter(row=>this.canRead(user,r,row));
     const out=[];
     for(const row of rows){
       let state='unknown';
-      try{const ref=await this.storage.status(row,this.scope(user,row));if(ref.objectId===row.object_id&&ref.version===row.version)state=ref.state;}catch{}
+      try{if(this.attachmentsConfigured){const ref=await this.storage.status(row,this.scope(user,row));if(ref.objectId===row.object_id&&ref.version===row.version)state=ref.state;}}catch{}
       const fresh=this.grant(user,id,revision);
       if(this.canRead(user,fresh,row))out.push({row,value:this.view(row,state)});
     }
@@ -37,6 +39,7 @@ export class Attachments{
   scope(user,row){return {resource:row.resource,revision:row.revision,purpose:row.purpose,actor:user.sub,version:row.version};}
   async upload(user,id,revision,requestKey,name,media,bytes){
     const r=this.grant(user,id,revision);check(Date.parse(r.openUntil)>this.clock(),409,'resource_closed');
+    this.requireStorage();
     check(valid(requestKey)&&typeof name==='string'&&name.length>0&&name.length<=160&&!/[\x00-\x1f\x7f/\\]/.test(name)&&types.includes(media)&&bytes.length>0&&bytes.length<=MAX,400,'invalid_file');
     const purpose=r.organizers.includes(user.sub)?'reference_material':'response_attachment';
     const checksum=createHash('sha256').update(bytes).digest('hex');
@@ -66,6 +69,7 @@ export class Attachments{
     const row=this.db.prepare('SELECT * FROM attachments WHERE tenant=? AND id=?').get(user.tenant,id);
     check(row,404,'attachment_not_found');
     const r=this.grant(user,row.resource,row.revision);check(this.canRead(user,r,row),404,'attachment_not_found');
+    this.requireStorage();
     const bytes=await this.storage.download(row,this.scope(user,row));
     const fresh=this.grant(user,row.resource,row.revision);check(this.canRead(user,fresh,row),404,'attachment_not_found');
     check(bytes.length===row.size&&createHash('sha256').update(bytes).digest('hex')===row.checksum,503,'integrity_failure');
@@ -73,6 +77,10 @@ export class Attachments{
   }
 }
 export function storageClient({base,token,fetcher=fetch}){
+  if(typeof base!=='string'||!base.trim()){
+    const unavailable=async()=>{throw new Fault(503,'storage_not_configured');};
+    return {configured:false,intent:unavailable,status:unavailable,upload:unavailable,download:unavailable};
+  }
   const url=new URL(base);if(!['https:','http:'].includes(url.protocol)||url.username||url.password||url.pathname!=='/'||url.search||url.hash)throw Error('Invalid storage URL');
   async function call(path,body,method='POST',headers={}){
     const bearer=await token();
@@ -81,6 +89,7 @@ export function storageClient({base,token,fetcher=fetch}){
     return r;
   }
   return {
+    configured:true,
     intent:async body=>(await call('/intents',body)).json(),
     status:async(row,scope)=>(await call('/objects/'+row.object_id+'/status',scope)).json(),
     upload:async(row,scope,bytes)=>(await call('/objects/'+row.object_id+'/content',bytes,'PUT',{'content-type':row.media,'x-nextstorage-scope':Buffer.from(JSON.stringify(scope)).toString('base64url')})).json(),

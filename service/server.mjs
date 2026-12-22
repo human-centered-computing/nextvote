@@ -24,7 +24,7 @@ export function server(service,authenticate){
   return createServer(async(req,res)=>{
     const reply=(status,data)=>{res.writeHead(status,{'content-type':'application/json','cache-control':'no-store','x-content-type-options':'nosniff'});res.end(JSON.stringify(data));};
     try{
-      if(req.method==='GET'&&req.url==='/api/nextvote/health')return reply(200,{status:'alive'});
+      if(req.method==='GET'&&req.url==='/api/nextvote/health')return reply(200,{status:'alive',attachmentsConfigured:service.attachmentsConfigured});
       if(active>=4)throw new Fault(429,'busy');active++;
       try{
         const u=await authenticate(req),path=new URL(req.url,'http://localhost').pathname;
@@ -33,6 +33,7 @@ export function server(service,authenticate){
         if(route&&req.method==='GET')return reply(200,await service.list(u,route[1],route[2]));
         if(route&&req.method==='POST'){
           service.grant(u,route[1],route[2]);
+          service.requireStorage();
           let size=0;const chunks=[];
           for await(const c of req){size+=c.length;if(size>MAX)throw new Fault(413,'file_too_large');chunks.push(c);}
           let name;try{name=decodeURIComponent(req.headers['x-filename']??'');}catch{throw new Fault(400,'invalid_file');}
